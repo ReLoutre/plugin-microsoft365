@@ -1,0 +1,168 @@
+id: entra-id-user-offboarding-with-approval
+namespace: company.team
+
+inputs:
+  - id: userPrincipalName
+    type: STRING
+    required: false
+    description: User to offboard when the flow is started manually. A webhook call sends it in its body instead.
+
+tasks:
+  - id: user
+    type: io.kestra.plugin.microsoft365.graph.Request
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: Reads the user. A guest UPN such as `jane_contoso.com#EXT#@tenant.onmicrosoft.com` is encoded by the task.
+    path: "/users/{{ trigger.body.userPrincipalName ?? inputs.userPrincipalName }}"
+    queryParameters:
+      $select: id,displayName,userPrincipalName,accountEnabled
+    fetchType: FETCH_ONE
+
+  - id: groups
+    type: io.kestra.plugin.microsoft365.graph.Request
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: Lists every group the user is a direct member of, across all pages.
+    path: "/users/{{ outputs.user.row.id }}/memberOf/microsoft.graph.group"
+    queryParameters:
+      $select: id,displayName,groupTypes,onPremisesSyncEnabled
+    fetchType: FETCH
+
+  - id: approval
+    type: io.kestra.plugin.core.flow.Pause
+    description: >-
+      Offboard {{ outputs.user.row.displayName }} ({{ outputs.user.row.userPrincipalName }})? The account will be
+      disabled, its sessions revoked, and it will be removed from {{ outputs.groups.count }} group(s). Resume to
+      continue; without an answer, the execution is cancelled after 24 hours.
+    timeout: PT24H
+    behavior: CANCEL
+
+  - id: lock_account
+    type: io.kestra.plugin.microsoft365.graph.Batch
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: >-
+      Two requests in a single $batch call. `revoke` depends on `disable`, so it only runs once the account is
+      disabled. With the default retryMode, the revokeSignInSessions POST is never sent twice.
+    from:
+      - id: disable
+        method: PATCH
+        url: "/users/{{ outputs.user.row.id }}"
+        body:
+          accountEnabled: false
+      - id: revoke
+        method: POST
+        url: "/users/{{ outputs.user.row.id }}/revokeSignInSessions"
+        dependsOn:
+          - disable
+
+  - id: memberships
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.groups.count > 0 }}"
+    then:
+      - id: remove_memberships
+        type: io.kestra.plugin.microsoft365.graph.Batch
+        tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+        clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+        clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+        description: >-
+          One DELETE per group, 20 per $batch call. Dynamic groups and groups synced from on-premises AD are skipped,
+          since their membership cannot be changed through Graph. Other failures are reported without stopping the flow.
+        from: >-
+          {{ outputs.groups.rows
+          | jq('map(select(((.groupTypes // []) | any(. == "DynamicMembership") | not) and .onPremisesSyncEnabled != true))')
+          | first | toJson }}
+        requestTemplate:
+          id: "{{ row.id }}"
+          method: DELETE
+          url: "/groups/{{ row.id }}/members/{{ outputs.user.row.id }}/$ref"
+        failOnError: false
+
+  - id: summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      {{ outputs.user.row.userPrincipalName }} is disabled and its sessions are revoked.
+      Removed from {{ outputs.remove_memberships.successCount ?? 0 }} group(s),
+      {{ outputs.remove_memberships.errorCount ?? 0 }} failure(s).
+
+triggers:
+  - id: hr_system
+    type: io.kestra.plugin.core.trigger.Webhook
+    key: "{{ secret('OFFBOARDING_WEBHOOK_KEY') }}"
+
+
+extend:
+  title: Entra ID User Offboarding with Approval and Microsoft Graph Batching
+  metaTitle: Entra ID User Offboarding with Approval Gate and Microsoft Graph | Kestra
+  shortDescription: When the HR system calls a webhook, show the user and its groups for approval, then disable the account, revoke its sessions and remove it from its groups in bulk.
+  metaDescription: Offboard an Entra ID user after approval: disable the account, revoke sessions and remove group memberships with Microsoft Graph batching.
+  description: |
+    Offboarding a user by hand means several admin portals and steps that are easy to forget. This flow is called by the HR system through a webhook, asks an operator to approve, then disables the Entra ID account, revokes its sessions and removes it from all its groups, with the result of each step recorded.
+
+    ## How it works
+
+    1. A **Webhook** trigger receives `{"userPrincipalName": "..."}` from the HR system. The flow can also be started manually with the `userPrincipalName` input.
+    2. The `user` task (**graph.Request**) reads the account, and the `groups` task lists all its group memberships, across every page.
+    3. The `approval` task (**Pause**) shows the user and the number of groups. An operator resumes the execution; without an answer, it is cancelled after 24 hours.
+    4. The `lock_account` task (**graph.Batch**) sends two requests in one `$batch` call: `PATCH accountEnabled: false`, then `POST revokeSignInSessions`, which `dependsOn` the first one. With the default `retryMode`, the POST is never sent twice.
+    5. The `remove_memberships` task sends one `DELETE .../members/{id}/$ref` per group through `$batch`, 20 per call. Dynamic and on-premises synced groups are skipped.
+    6. A log line sums up the result.
+
+    ## What you get
+
+    - A repeatable offboarding, started by the HR system and approved by a person.
+    - Sign-in blocked and sessions revoked as soon as the request is approved.
+    - The status of every Graph request in the execution outputs, for audits.
+
+    ## Who it's for
+
+    - Identity and access management teams.
+    - IT operations and security teams.
+
+    ## Why orchestrate this with Kestra
+
+    - The approval gate, the Graph calls and their order are declared in one flow.
+    - Each execution keeps the user, the approver's action and the response of every request.
+    - Secrets are stored in Kestra and masked in logs.
+
+    ## Prerequisites
+
+    - An Entra ID app registration with the `User.ReadWrite.All` and `GroupMember.ReadWrite.All` application permissions, with admin consent.
+    - Users with administrator roles cannot be disabled by an application without a privileged role.
+
+    ### Secrets
+
+    - `AZURE_TENANT_ID`: ID of the Entra ID tenant.
+    - `AZURE_CLIENT_ID`: application (client) ID of the app registration.
+    - `AZURE_CLIENT_SECRET`: client secret of the app registration.
+    - `OFFBOARDING_WEBHOOK_KEY`: secret key of the webhook URL.
+
+    ## Quick start
+
+    1. Create the four secrets in your namespace.
+    2. Execute the flow manually with a test user's `userPrincipalName`, and resume the `approval` task.
+    3. Check the `lock_account` and `remove_memberships` outputs.
+    4. Configure the HR system to call `/api/v1/main/executions/webhook/company.team/entra-id-user-offboarding-with-approval/{key}`.
+
+    ## How to extend
+
+    - Convert the mailbox to a shared mailbox, or remove licenses with `POST /users/{id}/assignLicense`.
+    - Notify the manager (`GET /users/{id}/manager`) in Microsoft Teams.
+    - Add a Microsoft Defender XDR check before approval with `io.kestra.plugin.microsoft365.defender.ListAlerts`.
+
+    ## Links
+
+    - [Microsoft Graph Request task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.request)
+    - [Microsoft Graph Batch task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.batch)
+    - [Revoke sign-in sessions](https://learn.microsoft.com/graph/api/user-revokesigninsessions)
+    - [Remove a group member](https://learn.microsoft.com/graph/api/group-delete-members)
+  tags:
+    - Infrastructure
+  subTags:
+    - Approval Gates
+    - Incident Response
+  ee: false
+  demo: false

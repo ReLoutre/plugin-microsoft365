@@ -1,0 +1,133 @@
+id: microsoft365-ownerless-groups-report
+namespace: company.team
+
+tasks:
+  - id: groups
+    type: io.kestra.plugin.microsoft365.graph.Request
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: Lists every Microsoft 365 group of the tenant. The task follows @odata.nextLink until the last page.
+    path: /groups
+    queryParameters:
+      $filter: "groupTypes/any(c:c eq 'Unified')"
+      $select: id,displayName,mail
+      $top: 999
+    fetchType: FETCH
+
+  - id: owners
+    type: io.kestra.plugin.microsoft365.graph.Batch
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: One GET per group, sent 20 at a time through $batch. Each response is keyed by the group id.
+    from: "{{ outputs.groups.rows | toJson }}"
+    requestTemplate:
+      id: "{{ row.id }}"
+      url: "/groups/{{ row.id }}/owners?$select=id"
+    concurrency: 4
+    fetchType: FETCH
+
+  - id: report
+    type: io.kestra.plugin.core.output.OutputValues
+    description: Joins the group list with the owner responses and keeps the groups with no owner.
+    values:
+      summary: >-
+        {{ {'groups': outputs.groups.rows, 'owners': outputs.owners.responses}
+        | jq('(.owners | map(select(.status == 200 and (.body.value | length) == 0) | .id)) as $ids
+        | [.groups[] | select(.id as $g | $ids | any(. == $g)) | .displayName]
+        | if length == 0 then "" else (length | tostring) + " Microsoft 365 group(s) without an owner: " + join(", ") end')
+        | first }}
+
+  - id: notify
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.report.values.summary != '' }}"
+    then:
+      - id: teams
+        type: io.kestra.plugin.microsoft365.teams.TeamsIncomingWebhook
+        url: "{{ secret('TEAMS_WEBHOOK_URL') }}"
+        payload: |
+          {
+            "text": {{ outputs.report.values.summary | toJson }}
+          }
+    else:
+      - id: all_good
+        type: io.kestra.plugin.core.log.Log
+        message: "All {{ outputs.groups.count }} Microsoft 365 groups have at least one owner."
+
+triggers:
+  - id: weekly
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 8 * * MON"
+
+
+extend:
+  title: Weekly Report of Microsoft 365 Groups Without an Owner
+  metaTitle: Microsoft 365 Ownerless Groups Report with Microsoft Graph | Kestra
+  shortDescription: List every Microsoft 365 group, check its owners in bulk through Microsoft Graph JSON batching, and post the ownerless groups to Microsoft Teams.
+  metaDescription: Find Microsoft 365 groups without an owner every week with Microsoft Graph JSON batching and alert a Microsoft Teams channel.
+  description: |
+    A Microsoft 365 group without an owner has nobody to approve access requests, renew it or answer for its content. This flow checks every group of the tenant each week and posts the ownerless ones to a Microsoft Teams channel, so the IT team can assign an owner before the group is forgotten.
+
+    ## How it works
+
+    1. A **Schedule** trigger starts the flow every Monday at 08:00.
+    2. The `groups` task (**graph.Request**) lists the Microsoft 365 groups with `$filter`, 999 per page, and follows `@odata.nextLink` until the last page.
+    3. The `owners` task (**graph.Batch**) builds one `GET /groups/{id}/owners` request per group from `requestTemplate`, and sends them through `$batch`, 20 per call and 4 calls at a time. Throttled requests are retried after `Retry-After`.
+    4. The `report` task joins both outputs with `jq` and keeps the groups whose owner list is empty.
+    5. If at least one group has no owner, the list is posted to Microsoft Teams. Otherwise, a log line confirms that every group has an owner.
+
+    ## What you get
+
+    - A weekly list of ownerless Microsoft 365 groups, in the channel where the IT team works.
+    - One HTTP call per 20 groups instead of one per group, with throttling handled by the task.
+    - No token handling, pagination loop or retry code to maintain.
+
+    ## Who it's for
+
+    - Microsoft 365 and Entra ID administrators.
+    - IT governance and compliance teams.
+
+    ## Why orchestrate this with Kestra
+
+    - The Graph calls, the join and the notification are declared in one flow, with the history of every run.
+    - Secrets stay in Kestra and are masked in logs.
+    - Retries, schedules and alerts come from Kestra instead of a script on a server.
+
+    ## Prerequisites
+
+    - An Entra ID app registration with the `Group.Read.All` application permission and admin consent.
+    - A Microsoft Teams incoming webhook (Workflows) for the target channel.
+
+    ### Secrets
+
+    - `AZURE_TENANT_ID`: ID of the Entra ID tenant.
+    - `AZURE_CLIENT_ID`: application (client) ID of the app registration.
+    - `AZURE_CLIENT_SECRET`: client secret of the app registration.
+    - `TEAMS_WEBHOOK_URL`: URL of the Microsoft Teams incoming webhook.
+
+    ## Quick start
+
+    1. Create the four secrets in your namespace.
+    2. Import the blueprint and click **Execute**.
+    3. Check the `report` output and the message in Teams, then keep the weekly trigger enabled.
+
+    ## How to extend
+
+    - Use `$expand=owners` in another `Batch` request to also flag groups with a single owner.
+    - Add a `graph.Batch` task that assigns a default owner (`POST /groups/{id}/owners/$ref`).
+    - Send the report by email with `io.kestra.plugin.microsoft365.outlook.Send`.
+
+    ## Links
+
+    - [Microsoft Graph Request task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.request)
+    - [Microsoft Graph Batch task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.batch)
+    - [Microsoft Graph JSON batching](https://learn.microsoft.com/graph/json-batching)
+    - [List group owners](https://learn.microsoft.com/graph/api/group-list-owners)
+  tags:
+    - Business
+  subTags:
+    - Reporting & Digests
+    - Policy & Compliance
+  ee: false
+  demo: false

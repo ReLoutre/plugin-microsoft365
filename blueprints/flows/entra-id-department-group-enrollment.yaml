@@ -1,0 +1,158 @@
+id: entra-id-department-group-enrollment
+namespace: company.team
+
+inputs:
+  - id: department
+    type: STRING
+    defaults: Sales
+    description: Value of the `department` attribute of the users to enroll.
+  - id: groupId
+    type: STRING
+    defaults: 00000000-0000-0000-0000-000000000000
+    description: Object ID of the Microsoft 365 or security group to enroll the users in.
+
+tasks:
+  - id: changes
+    type: io.kestra.plugin.microsoft365.graph.Request
+    tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+    clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+    clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+    description: >-
+      The first run reads every user and returns a delta link. Later runs start from the saved delta link, so they
+      only return the users created or changed since the previous run.
+    path: "{{ kv('entra_users_delta_' ~ inputs.groupId, errorOnMissing=false) ?? '/users/delta?$select=id,displayName,department' }}"
+    fetchType: FETCH
+
+  - id: matches
+    type: io.kestra.plugin.core.output.OutputValues
+    description: Keeps the users of the department. Deleted users (with @removed) are skipped.
+    values:
+      users: >-
+        {{ outputs.changes.rows
+        | jq('map(select((has("@removed") | not) and .department == ' ~ (inputs.department | toJson) ~ '))')
+        | first | toJson }}
+
+  - id: enroll
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.matches.values.users != '[]' }}"
+    then:
+      - id: add_members
+        type: io.kestra.plugin.microsoft365.graph.Batch
+        tenantId: "{{ secret('AZURE_TENANT_ID') }}"
+        clientId: "{{ secret('AZURE_CLIENT_ID') }}"
+        clientSecret: "{{ secret('AZURE_CLIENT_SECRET') }}"
+        description: >-
+          One POST per user, 20 per $batch call. The default retryMode never sends a POST twice after a 503 or 504.
+          Users that are already members get a 400, which is reported without failing the task.
+        from: "{{ outputs.matches.values.users }}"
+        requestTemplate:
+          id: "{{ row.id }}"
+          method: POST
+          url: "/groups/{{ inputs.groupId }}/members/$ref"
+          body:
+            "@odata.id": "https://graph.microsoft.com/v1.0/directoryObjects/{{ row.id }}"
+        failOnError: false
+
+      - id: unexpected_errors
+        type: io.kestra.plugin.core.output.OutputValues
+        values:
+          count: >-
+            {{ outputs.add_members.responses
+            | jq('map(select(.status >= 400 and ((.body.error.message // "") | contains("already exist") | not))) | length')
+            | first }}
+
+      - id: stop_on_errors
+        type: io.kestra.plugin.core.execution.Fail
+        description: The delta link is not saved, so the next run sends the failed users again.
+        condition: "{{ outputs.unexpected_errors.values.count | number > 0 }}"
+        errorMessage: "{{ outputs.unexpected_errors.values.count }} user(s) could not be added to the group, see the add_members output."
+
+      - id: summary
+        type: io.kestra.plugin.core.log.Log
+        message: >-
+          {{ outputs.add_members.successCount }} user(s) of {{ inputs.department }} added to the group,
+          {{ outputs.add_members.errorCount }} already member(s).
+
+  - id: save_delta_link
+    type: io.kestra.plugin.core.kv.Set
+    description: Saved only when every user was enrolled, so that a failed run is processed again.
+    key: "entra_users_delta_{{ inputs.groupId }}"
+    value: "{{ outputs.changes.deltaLink }}"
+
+triggers:
+  - id: hourly
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 * * * *"
+
+
+extend:
+  title: Incremental Entra ID Group Enrollment by Department with Delta Queries
+  metaTitle: Entra ID Department Group Enrollment with Microsoft Graph Delta Queries | Kestra
+  shortDescription: Every hour, read only the Entra ID users created or changed since the last run with a delta query, and add the users of a department to a group in bulk.
+  metaDescription: Add new Entra ID users of a department to a group every hour with Microsoft Graph delta queries, JSON batching and a delta link kept in Kestra KV.
+  description: |
+    Dynamic membership rules need an Entra ID P1 license and only cover what a rule can express. This flow keeps a group in sync with the `department` attribute of users: every hour it reads only the users created or changed since the previous run, and adds the users of the department to the group in bulk.
+
+    ## How it works
+
+    1. A **Schedule** trigger starts the flow every hour.
+    2. The `changes` task (**graph.Request**) calls `/users/delta`. The first run reads every user; later runs start from the delta link saved in the KV store, so only the changes are returned. All pages are read, and the new `@odata.deltaLink` is in the `deltaLink` output.
+    3. The `matches` task keeps the users of the department with `jq`, and skips deleted users.
+    4. The `add_members` task (**graph.Batch**) sends one `POST /groups/{id}/members/$ref` per user through `$batch`, 20 per call. With the default `retryMode`, a POST is never sent twice, so no duplicate request is made after a 503 or 504.
+    5. Users that are already members are ignored. Any other error stops the flow before the delta link is saved, so the next run tries again.
+    6. The `save_delta_link` task saves the new delta link in the KV store.
+
+    ## What you get
+
+    - A group that follows the department attribute within an hour, without a dynamic membership license.
+    - Incremental runs: only changed users are read and sent, even in large tenants.
+    - No lost changes: the delta link only moves forward when every user was enrolled.
+
+    ## Who it's for
+
+    - Entra ID and Microsoft 365 administrators.
+    - IT operations teams that automate joiner and mover processes.
+
+    ## Why orchestrate this with Kestra
+
+    - The delta link is kept in the Kestra KV store, with no external database.
+    - Every run is recorded with its inputs, outputs and the response of each Graph request.
+    - Schedules, retries and failure alerts are declared in YAML instead of a cron script.
+
+    ## Prerequisites
+
+    - An Entra ID app registration with the `User.Read.All` and `GroupMember.ReadWrite.All` application permissions, with admin consent.
+    - The object ID of a group that is not a dynamic group.
+
+    ### Secrets
+
+    - `AZURE_TENANT_ID`: ID of the Entra ID tenant.
+    - `AZURE_CLIENT_ID`: application (client) ID of the app registration.
+    - `AZURE_CLIENT_SECRET`: client secret of the app registration.
+
+    ## Quick start
+
+    1. Create the three secrets in your namespace.
+    2. Set the defaults of the `department` and `groupId` inputs.
+    3. Click **Execute**: the first run enrolls every user of the department and saves the delta link.
+    4. Check the `add_members` output, then keep the hourly trigger enabled.
+
+    ## How to extend
+
+    - Remove users who left the department with a `DELETE /groups/{id}/members/{userId}/$ref` request.
+    - Use one flow per department with `Subflow` or `Loop` over a list of department and group pairs.
+    - Notify the group owners in Microsoft Teams with `io.kestra.plugin.microsoft365.teams.TeamsIncomingWebhook`.
+
+    ## Links
+
+    - [Microsoft Graph Request task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.request)
+    - [Microsoft Graph Batch task](https://kestra.io/plugins/plugin-microsoft365/graph/io.kestra.plugin.microsoft365.graph.batch)
+    - [Use delta query to track changes](https://learn.microsoft.com/graph/delta-query-overview)
+    - [Add group members](https://learn.microsoft.com/graph/api/group-post-members)
+  tags:
+    - Infrastructure
+  subTags:
+    - Day 2 Operations
+    - Infrastructure Automation
+  ee: false
+  demo: false
